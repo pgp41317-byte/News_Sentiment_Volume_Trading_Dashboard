@@ -1,0 +1,94 @@
+"""
+Stock universe manager.
+- NIFTY 500 + F&O stocks, deduped, with .NS suffix.
+- Gracefully handles renamed / delisted tickers.
+"""
+
+import requests
+import pandas as pd
+import streamlit as st
+from config import IST
+import datetime
+
+# ── Hard-coded seed lists (fallback + base) ───
+# Top NIFTY 50 / 100 / 200 representative tickers (will be extended dynamically)
+_NIFTY50_SEED = [
+    "RELIANCE","TCS","HDFCBANK","INFY","ICICIBANK","HINDUNILVR","ITC",
+    "SBIN","BHARTIARTL","KOTAKBANK","LT","HCLTECH","AXISBANK","ASIANPAINT",
+    "MARUTI","SUNPHARMA","TITAN","BAJFINANCE","NESTLEIND","WIPRO","ULTRACEMCO",
+    "POWERGRID","NTPC","TECHM","INDUSINDBK","COALINDIA","BAJAJFINSV","HINDALCO",
+    "JSWSTEEL","TATASTEEL","ONGC","BPCL","BRITANNIA","DIVISLAB","DRREDDY",
+    "CIPLA","HEROMOTOCO","EICHERMOT","APOLLOHOSP","BAJAJ-AUTO","ADANIENT",
+    "ADANIPORTS","GRASIM","TATAMOTORS","M&M","HDFCLIFE","SBILIFE","TATACONSUM",
+    "PIDILITIND","SIEMENS",
+]
+
+_NIFTY_NEXT50_SEED = [
+    "AUROPHARMA","BANDHANBNK","BANKBARODA","BERGEPAINT","BIOCON","BOSCHLTD",
+    "CANBK","CHOLAFIN","COLPAL","CONCOR","COROMANDEL","CUMMINSIND","DALBHARAT",
+    "DEEPAKNTR","DLF","ESCORTS","FEDERALBNK","GAIL","GODREJCP","GODREJPROP",
+    "HAL","HAVELLS","HINDPETRO","ICICIGI","ICICIPRULI","IDBI","IDFCFIRSTB",
+    "IGL","INDHOTEL","INDUSTOWER","IRCTC","JINDALSTEL","JUBLFOOD","LICHSGFIN",
+    "LUPIN","MARICO","MFSL","MOTHERSON","MPHASIS","MRF","MUTHOOTFIN",
+    "NAUKRI","NHPC","OBEROIRLTY","OFSS","PEL","PETRONET","PIIND","PNB",
+]
+
+_FO_SEED = [
+    "AARTIIND","ABB","ABBOTINDIA","ABCAPITAL","ABFRL","ACC","ADANIGREEN",
+    "ADANITRANS","ALKEM","ALKYLAMINE","AMARAJABAT","AMBUJACEM","ANGELONE",
+    "APLAPOLLO","APLLTD","ASTRAL","ATUL","AUBANK","BALRAMCHIN","BATAINDIA",
+    "BEL","BEML","BHARATFORG","BHEL","BSOFT","BSE","CAMS","CANFINHOME",
+    "CARBORUNDUM","CASTROLIND","CESC","CUB","CYIENT","DABUR","DELHIVERY",
+    "DELTACORP","DEVYANI","DIXON","DMART","ECLERX","EDELWEISS","ELGIEQUIP",
+    "EMAMILTD","ENDURANCE","EPIGRAL","EQUITASBNK","EXIDEIND","FACT","FINCABLES",
+    "FINPIPE","FSL","GICRE","GILLETTE","GLAXO","GNFC","GPIL","GRANULES",
+    "GSFC","GUJGASLTD","HDFCAMC","HFCL","HINDCOPPER","HONAUT","IBULHSGFIN",
+    "ICICIB22","IDEA","IFBIND","IIFL","INDIACEM","INDIAMART","INDIANB",
+    "INDIGO","INGERRAND","INTELLECT","IOC","IPCALAB","IRB","IRFC","JKCEMENT",
+    "JKLAKSHMI","JKPAPER","JMFINANCIL","JSL","JSWENERGY","JUBILANT","KAJARIACER",
+    "KALPATPOWR","KEC","KFINTECH","KPITTECH","KRBL","LALPATHLAB","LAURUSLABS",
+    "LI&FHEALTH","LICHSGFIN","LINDEINDIA","LTIM","LTTS","LUXIND","M&MFIN",
+    "MANAPPURAM","MAPMYINDIA","MAXHEALTH","MCX","METROPOLIS","MGHL","MMTC",
+    "MOIL","MRPL","NATIONALUM","NAVINFLUOR","NETWORK18","NIACL","NMDC",
+    "NOCIL","NYKAA","OIL","OLECTRA","ORIENTCEM","PAGEIND","PATANJALI",
+    "PAYTM","PCBL","PERSISTENT","PGHH","PHOENIXLTD","POLYCAB","POLYPLEX",
+    "POONAWALLA","PRESTIGE","PRINCEPIPE","PRSMJOHNSN","PSB","QUESS","RADICO",
+    "RAIN","RAJESHEXPO","RAMCOCEM","RANT","RATNAMANI","RAYMOND","RCF",
+    "RECLTD","REDINGTON","ROUTE","SAIL","SCHAEFFLER","SHREECEM","SHRIRAMFIN",
+    "SJVN","SKFINDIA","SMLISUZU","SOBHA","SOLARINDS","SONACOMS","STARHEALTH",
+    "STLTECH","SUDARSCHEM","SUMICHEM","SUNPHARMA","SUNTV","SUPREMEIND",
+    "SUVENPHAR","SUZLON","SYNGENE","TANLA","TATACHEM","TATACOMM","TATAELXSI",
+    "TATAPOWER","TTML","TV18BRDCST","TVSSCS","TVSMOTOR","UBL","UJJIVANSFB",
+    "UNIONBANK","UNOMINDA","UPL","UCOBANK","UTIAMC","VEDL","VINATIORGA",
+    "VOLTAS","VBL","WELCORP","WHIRLPOOL","WIPRO","YESBANK","ZEEL","ZOMATO",
+    "ZYDUSLIFE",
+]
+
+_KNOWN_PROBLEMATIC = {
+    "RANT","MMTC","MGHL","ICICIB22","LI&FHEALTH","EDELWEISS",
+}
+
+@st.cache_data(ttl=3600)
+def get_full_universe():
+    """Return deduplicated list of tickers with .NS suffix."""
+    tickers = set()
+    for t in (_NIFTY50_SEED + _NIFTY_NEXT50_SEED + _FO_SEED):
+        if t not in _KNOWN_PROBLEMATIC:
+            tickers.add(t)
+
+    # Try to extend from NSE CSV (public endpoint)
+    try:
+        url = "https://archives.nseindia.com/content/equities/EQUITY_L.csv"
+        df = pd.read_csv(url, usecols=["SYMBOL"], nrows=2000)
+        for sym in df["SYMBOL"].dropna():
+            sym = str(sym).strip().upper()
+            if sym and sym not in _KNOWN_PROBLEMATIC:
+                tickers.add(sym)
+    except Exception:
+        pass  # use seed list
+
+    ns_tickers = sorted([f"{t}.NS" for t in tickers])
+    return ns_tickers
+
+def get_index_tickers():
+    return ["^NSEI", "^NSEBANK"]
